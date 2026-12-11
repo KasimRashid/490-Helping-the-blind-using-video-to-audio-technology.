@@ -44,6 +44,9 @@ class YOLOApp:
         self.voice_speed, self.voice_index = 160, 1
         self.colorblind, self.C = False, THEMES["default"]
 
+        self.voice_speed, self.voice_index = 160, 1 
+        self.colorblind, self.C = False, THEMES["default"]
+        
         self.stream = cv2.VideoCapture(0)
         self.latest_labels, self.latest_message, self.annotated = [], "", None
         self.yolo_lock = threading.Lock()
@@ -268,6 +271,7 @@ class YOLOApp:
 
     def _recolor(self, widget, mapping):
         for opt in ("bg", "fg", "highlightbackground", "troughcolor", "insertbackground"):
+        #for opt in ("bg", "fg", "highlightbackground", "troughcolor"):
             try:
                 cur = str(widget.cget(opt)).lower()
             except tk.TclError:
