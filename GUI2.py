@@ -7,10 +7,19 @@ from tkinter import font as tkfont
 import cv2
 import threading
 import time
+import queue
+import os
+from tkinter import filedialog
 from PIL import Image, ImageTk
 from ultralytics import YOLO
 from narration2 import make_sentence, speak
 from location import describe_locations, make_location_sentence
+from speaker import Speaker
+import reading_mode
+import menu as menu_mod
+
+OCR_ENGINE = "easyocr"
+DEFAULT_UNDER_PRICE = "15"
 
 # --- THEME & CONFIG ---
 MODEL_PATH, FPS_CAP, FEED_W, FEED_H = "yolo26n.pt", 30, 720, 480
@@ -50,6 +59,13 @@ class YOLOApp:
 
         self.fps_counter, self.fps_display, self.fps_time = 0, 0, time.time()
 
+        # Menu reader state. OCR runs in a worker; results come back through scan_results
+        # and are handled in _gui_loop (Tkinter is not thread-safe).
+        self.speaker = Speaker(speak)
+        self.menu_session = menu_mod.MenuSession()
+        self.scan_results = queue.Queue()
+        self.scanning = False
+
         self._build_ui()
         threading.Thread(target=self._load_model, daemon=True).start()
         self._gui_loop()
@@ -85,10 +101,13 @@ class YOLOApp:
 
             # Narration style from GUI.py: heard only when objects are introduced
             # (Terminal printing is removed to follow your instructions)
+            # Routine narration is dropped while speech is playing or a reply is waiting
             if self.narration_on:
-                speak(message, rate=self.voice_speed, voice_index=self.voice_index)
+                self.speaker.routine(message, rate=self.voice_speed, voice_index=self.voice_index)
+            time.sleep(0.05)
 
     def _gui_loop(self):
+        self._handle_scan_results()
         if not self.paused:
             ret, frame = self.stream.read()
             if ret:
@@ -201,6 +220,152 @@ class YOLOApp:
 
         tk.Button(ctrl_sec, text="✕ QUIT", command=self._quit, font=btn_font, bg=DANGER, fg=BG, relief="flat").pack(fill="x", padx=8, pady=1)
 
+        # Menu reader bar (below the camera feed so the sidebar layout is unchanged)
+        menu_box = tk.Frame(self.root, bg=PANEL_BG, highlightthickness=1, highlightbackground=BORDER)
+        menu_box.pack(fill="x", padx=16, pady=(0, 8))
+        menu_title = tk.Label(menu_box, text="▸ MENU READER", font=status_font, fg=ACCENT_DIM, bg=PANEL_BG)
+        menu_title.pack(anchor="w", padx=6, pady=(2, 2))
+        self.sections.append((menu_box, menu_title))
+
+        row1 = tk.Frame(menu_box, bg=PANEL_BG)
+        row1.pack(fill="x", padx=6, pady=2)
+        self.open_btn = tk.Button(row1, text="📂 OPEN MENU PHOTO", command=self._open_menu_photo,
+                                  font=btn_font, bg=ACCENT, fg=BG, relief="flat")
+        self.open_btn.pack(side="left", padx=2)
+        self.cam_scan_btn = tk.Button(row1, text="📷 SCAN CAMERA", command=self._scan_camera,
+                                      font=btn_font, bg=ACCENT_DIM, fg=BG, relief="flat")
+        self.cam_scan_btn.pack(side="left", padx=2)
+        tk.Button(row1, text="📖 READ MENU", command=self._ask_read_menu, font=btn_font,
+                  bg=ACCENT_DIM, fg=BG, relief="flat").pack(side="left", padx=2)
+        self.menu_status_var = tk.StringVar(value="No menu loaded")
+        tk.Label(row1, textvariable=self.menu_status_var, font=status_font, fg=TEXT, bg=PANEL_BG).pack(side="left", padx=8)
+
+        row2 = tk.Frame(menu_box, bg=PANEL_BG)
+        row2.pack(fill="x", padx=6, pady=2)
+        self.item_var = tk.StringVar(value="")
+        self.item_menu = tk.OptionMenu(row2, self.item_var, "")
+        self.item_menu.config(font=btn_font, bg=PANEL_BG, fg=TEXT, highlightthickness=1,
+                              highlightbackground=BORDER, relief="flat", width=22)
+        self.item_menu["menu"].config(bg=PANEL_BG, fg=TEXT)
+        self.item_menu.pack(side="left", padx=2)
+        tk.Button(row2, text="💲 FIND PRICE", command=self._ask_find_price, font=btn_font,
+                  bg=ACCENT_DIM, fg=BG, relief="flat").pack(side="left", padx=2)
+        tk.Label(row2, text="Under $", font=status_font, fg=TEXT, bg=PANEL_BG).pack(side="left", padx=(12, 0))
+        self.under_var = tk.StringVar(value=DEFAULT_UNDER_PRICE)
+        tk.Entry(row2, textvariable=self.under_var, width=6, font=btn_font, bg=BG, fg=TEXT,
+                 insertbackground=TEXT, relief="flat").pack(side="left", padx=2)
+        tk.Button(row2, text="WHAT'S UNDER", command=self._ask_under, font=btn_font,
+                  bg=ACCENT_DIM, fg=BG, relief="flat").pack(side="left", padx=2)
+
+        self.answer_var = tk.StringVar(value="—")
+        tk.Label(menu_box, textvariable=self.answer_var, font=narr_font, fg=TEXT, bg=PANEL_BG,
+                 wraplength=940, justify="left").pack(anchor="w", padx=8, pady=(2, 4))
+
+    # ---------------- Menu reader ----------------
+    def _open_menu_photo(self):
+        path = filedialog.askopenfilename(title="Open menu photo",
+                                          filetypes=[("Images", "*.jpg *.jpeg *.png *.bmp *.webp"), ("All files", "*.*")])
+        if path:
+            # A chosen photo is assumed to be one clear page, so no page cropping
+            self._start_scan(lambda: reading_mode.load_image(path), os.path.basename(path), find_page=False)
+
+    def _scan_camera(self):
+        with self.yolo_lock:
+            frame = None if self._latest_raw is None else self._latest_raw.copy()
+        if frame is None:
+            self._answer("No camera frame available.")
+            return
+        self._start_scan(lambda: frame, "camera", find_page=True)
+
+    def _start_scan(self, get_image, source, find_page):
+        if self.scanning:
+            self._answer("A scan is already running.")
+            return
+        self.scanning = True
+        self.open_btn.config(state="disabled")
+        self.cam_scan_btn.config(state="disabled")
+        self.menu_status_var.set(self.menu_session.scanning(source))
+        threading.Thread(target=self._scan_worker, args=(get_image, source, find_page), daemon=True).start()
+
+    def _scan_worker(self, get_image, source, find_page):
+        # Background thread: never touches Tkinter, only puts one result on the queue
+        try:
+            scan = reading_mode.scan_image(get_image(), OCR_ENGINE, source=source, find_page=find_page)
+            # Keep the whole scan (text, boxes, confidence) paired with the menu built from it
+            self.scan_results.put(("ok", (scan, menu_mod.build_menu(scan.lines, source=source))))
+        except ImportError:
+            self.scan_results.put(("error", f"OCR not installed (pip install {OCR_ENGINE})."))
+        except Exception as e:
+            print(f"[SCAN ERROR]: {e}")
+            self.scan_results.put(("error", "Scan failed."))
+
+    def _handle_scan_results(self):
+        try:
+            kind, payload = self.scan_results.get_nowait()
+        except queue.Empty:
+            return
+        self.scanning = False
+        self.open_btn.config(state="normal")
+        self.cam_scan_btn.config(state="normal")
+        if kind == "ok":
+            scan, new_menu = payload
+            message = self.menu_session.offer(new_menu, scan)
+        else:
+            message = self.menu_session.failed(payload)
+        current = self.menu_session.menu
+        self.menu_status_var.set(f"Current menu: {current.source} ({len(current.items)} items)"
+                                 if current else "No menu loaded")
+        self._refresh_item_choices()
+        self._answer(message)
+
+    def _refresh_item_choices(self):
+        current = self.menu_session.menu
+        names, seen = [], set()
+        for item in (current.items if current else []):
+            key = item.name.strip().lower()
+            if key not in seen:          # one entry per name; find_price reports conflicts
+                seen.add(key)
+                names.append(item.name)
+        dropdown = self.item_menu["menu"]
+        dropdown.delete(0, "end")
+        for name in names:
+            dropdown.add_command(label=name, command=lambda n=name: self.item_var.set(n))
+        if self.item_var.get() not in names:
+            self.item_var.set(names[0] if names else "")
+
+    def _current_menu(self):
+        if self.menu_session.menu is None:
+            self._answer("No menu loaded. Open a menu photo first.")
+        return self.menu_session.menu
+
+    def _ask_read_menu(self):
+        current = self._current_menu()
+        if current:
+            self._answer(menu_mod.read_menu(current))
+
+    def _ask_find_price(self):
+        current = self._current_menu()
+        if current:
+            name = self.item_var.get()
+            self._answer(menu_mod.find_price(current, name) if name else "Choose an item first.")
+
+    def _ask_under(self):
+        current = self._current_menu()
+        if not current:
+            return
+        limit = menu_mod.parse_limit(self.under_var.get())
+        if limit is None:
+            self._answer("Type a price like 15 or 12.50.")
+            return
+        self._answer(menu_mod.items_under(current, limit))
+
+    def _answer(self, text):
+        # Show and speak. reply() goes ahead of any waiting background narration, and
+        # force=True lets the user hear the same answer again right away.
+        self.answer_var.set(text)
+        if self.narration_on:
+            self.speaker.reply(text, rate=self.voice_speed, voice_index=self.voice_index, force=True)
+
     def _update_speed(self, val):
         self.voice_speed = int(val)
         self.speed_label.config(text=val)
@@ -221,6 +386,8 @@ class YOLOApp:
 
     def _toggle_narration(self):
         self.narration_on = not self.narration_on
+        if not self.narration_on:
+            self.speaker.clear()  # muted: nothing already waiting gets spoken
         self.narr_btn.config(text="🔊 NARRATION: ON" if self.narration_on else "🔇 NARRATION: OFF", bg=self.C["ACCENT_DIM"] if self.narration_on else self.C["BORDER"])
 
     def _toggle_colorblind(self):
@@ -267,6 +434,7 @@ class YOLOApp:
     def _quit(self):
         # Proper shutdown sequence to prevent core dump
         self.running = False
+        self.speaker.stop()
         time.sleep(0.2) # Wait for YOLO thread to exit
         self.stream.release()
         self.root.destroy()
