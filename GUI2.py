@@ -1,4 +1,4 @@
-# Everything fits (Kasim features + my features)
+# Everything fits (Kasim features + my(V old classmate) features + priority/urgent warnings)
 # Keeps male voice as default but female voice is just male voice with a different accent
 
 
@@ -20,6 +20,7 @@ import menu as menu_mod
 
 OCR_ENGINE = "easyocr"
 DEFAULT_UNDER_PRICE = "15"
+from priority import prioritize, urgent_message, set_focus
 
 # --- THEME & CONFIG ---
 MODEL_PATH, FPS_CAP, FEED_W, FEED_H = "yolo26n.pt", 30, 720, 480
@@ -49,6 +50,9 @@ class YOLOApp:
 
         # Control flags and Audio state
         self.narration_on, self.paused, self.running = True, False, True
+        self.voice_speed, self.voice_index = 160, 1
+        self.colorblind, self.C = False, THEMES["default"]
+
         self.voice_speed, self.voice_index = 160, 1 
         self.colorblind, self.C = False, THEMES["default"]
         
@@ -88,23 +92,29 @@ class YOLOApp:
 
             results = self.model(raw, verbose=False)
             labels = [self.model.names[int(box.cls[0])] for box in results[0].boxes]
-          
-        ##### Kasim added for Location 
+
+        ##### Kasim added for Location
             height, width = raw.shape[:2]
             items = describe_locations(results[0], self.model.names, width, height)
+        ##### Priority: rank by class importance, distance, and user focus objects
+            items = prioritize(items)
             message = make_location_sentence(items)
+            alert = urgent_message(items)   # e.g. "Warning, car ahead, close" or None
          #####
             annotated = self._draw_boxes(raw, results[0]) if self.colorblind else results[0].plot()
 
             with self.yolo_lock:
-                self.annotated, self.latest_labels, self.latest_message = annotated, labels, message
+                # Show the warning in the NARRATION panel when there is one
+                self.annotated, self.latest_labels, self.latest_message = annotated, labels, (alert or message)
 
             # Narration style from GUI.py: heard only when objects are introduced
             # (Terminal printing is removed to follow your instructions)
             # Routine narration is dropped while speech is playing or a reply is waiting
             if self.narration_on:
-                self.speaker.routine(message, rate=self.voice_speed, voice_index=self.voice_index)
-            time.sleep(0.05)
+                if alert:
+                    speak(alert, rate=self.voice_speed, voice_index=self.voice_index, urgent=True)
+                else:
+                    speak(message, rate=self.voice_speed, voice_index=self.voice_index)
 
     def _gui_loop(self):
         self._handle_scan_results()
@@ -149,7 +159,7 @@ class YOLOApp:
 
         main_row = tk.Frame(self.root, bg=BG)
         main_row.pack(padx=16, pady=(0, 5))
-        
+
         feed_wrapper = tk.Frame(main_row, bg=BORDER, highlightthickness=1)
         feed_wrapper.pack(side="left")
         self.canvas = tk.Canvas(feed_wrapper, width=FEED_W, height=FEED_H, bg="#08090d", highlightthickness=0)
@@ -182,6 +192,20 @@ class YOLOApp:
         self.count_var = tk.StringVar(value="Objects : 0 | Unique : 0")
         tk.Label(count_sec, textvariable=self.count_var, font=status_font, fg=TEXT, bg=PANEL_BG).pack(anchor="w", padx=8)
 
+        # Priority: user types objects to hear about first, e.g. "chair, door"
+        prio_sec = section("▸ PRIORITY OBJECTS")
+        prio_row = tk.Frame(prio_sec, bg=PANEL_BG)
+        prio_row.pack(fill="x", padx=8, pady=1)
+        self.prio_entry = tk.Entry(prio_row, font=status_font, bg=BG, fg=TEXT, insertbackground=TEXT,
+                                   relief="flat", highlightthickness=1, highlightbackground=BORDER)
+        self.prio_entry.pack(side="left", fill="x", expand=True, ipady=2)
+        self.prio_entry.bind("<Return>", lambda e: self._apply_priority())
+        tk.Button(prio_row, text="SET", command=self._apply_priority, font=status_font,
+                  bg=ACCENT_DIM, fg=BG, relief="flat").pack(side="left", padx=(4, 0))
+        self.prio_var = tk.StringVar(value="none (e.g. chair, door)")
+        tk.Label(prio_sec, textvariable=self.prio_var, font=status_font, fg=TEXT_DIM, bg=PANEL_BG,
+                 wraplength=210, justify="left").pack(anchor="w", padx=8)
+
         ctrl_sec = section("▸ CONTROLS")
         self.pause_btn = tk.Button(ctrl_sec, text="⏸ PAUSE", command=self._toggle_pause, font=btn_font, bg=ACCENT, fg=BG, relief="flat")
         self.pause_btn.pack(fill="x", padx=8, pady=1)
@@ -191,27 +215,27 @@ class YOLOApp:
         # Audio Settings Section
         audio_sec = section("▸ AUDIO SETTINGS", pady_int=5)
         tk.Label(audio_sec, text="Voice Speed", font=status_font, fg=TEXT, bg=PANEL_BG).pack(anchor="w", padx=8)
-        
-        self.speed_scale = tk.Scale(audio_sec, from_=100, to_=300, orient="horizontal",
-                                    bg=PANEL_BG, fg=ACCENT, troughcolor=BG, 
+
+        self.speed_scale = tk.Scale(audio_sec, from_=100, to=300, orient="horizontal",
+                                    bg=PANEL_BG, fg=ACCENT, troughcolor=BG,
                                     highlightthickness=1, highlightbackground=BORDER,
                                     command=self._update_speed, showvalue=False, bd=0)
         self.speed_scale.set(self.voice_speed)
         self.speed_scale.pack(fill="x", padx=10)
-        
+
         self.speed_label = tk.Label(audio_sec, text=str(self.voice_speed), font=btn_font, fg=ACCENT, bg=PANEL_BG)
         self.speed_label.pack()
 
         # Male and Female buttons
         v_frame = tk.Frame(audio_sec, bg=PANEL_BG)
         v_frame.pack(fill="x", padx=10, pady=2)
-        self.m_btn = tk.Button(v_frame, text="MALE", command=lambda: self._set_voice(0), 
-                               font=btn_font, bg=PANEL_BG, fg=TEXT, 
+        self.m_btn = tk.Button(v_frame, text="MALE", command=lambda: self._set_voice(0),
+                               font=btn_font, bg=PANEL_BG, fg=TEXT,
                                highlightthickness=1, highlightbackground=TEXT, relief="flat")
         self.m_btn.pack(side="left", expand=True, fill="x", padx=2)
-        
-        self.f_btn = tk.Button(v_frame, text="FEMALE", command=lambda: self._set_voice(1), 
-                               font=btn_font, bg=ACCENT_DIM, fg=BG, 
+
+        self.f_btn = tk.Button(v_frame, text="FEMALE", command=lambda: self._set_voice(1),
+                               font=btn_font, bg=ACCENT_DIM, fg=BG,
                                highlightthickness=1, highlightbackground=ACCENT, relief="flat")
         self.f_btn.pack(side="left", expand=True, fill="x", padx=2)
 
@@ -365,10 +389,16 @@ class YOLOApp:
         self.answer_var.set(text)
         if self.narration_on:
             self.speaker.reply(text, rate=self.voice_speed, voice_index=self.voice_index, force=True)
+    def _apply_priority(self):
+        # Reads the entry box and tells priority.py which objects to boost
+        text = self.prio_entry.get()
+        set_focus(text)
+        names = ", ".join(w.strip().lower() for w in text.split(",") if w.strip())
+        self.prio_var.set(f"focus: {names}" if names else "none (e.g. chair, door)")
 
     def _update_speed(self, val):
-        self.voice_speed = int(val)
-        self.speed_label.config(text=val)
+        self.voice_speed = int(float(val))
+        self.speed_label.config(text=str(self.voice_speed))
 
     def _set_voice(self, idx):
         # Switches voice index and updates button visuals
@@ -405,7 +435,8 @@ class YOLOApp:
         self.cb_btn.config(text="◐ COLORBLIND: ON" if self.colorblind else "◐ COLORBLIND: OFF")
 
     def _recolor(self, widget, mapping):
-        for opt in ("bg", "fg", "highlightbackground", "troughcolor"):
+        for opt in ("bg", "fg", "highlightbackground", "troughcolor", "insertbackground"):
+        #for opt in ("bg", "fg", "highlightbackground", "troughcolor"):
             try:
                 cur = str(widget.cget(opt)).lower()
             except tk.TclError:
