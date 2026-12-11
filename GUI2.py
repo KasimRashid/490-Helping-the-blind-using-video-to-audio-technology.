@@ -1,4 +1,4 @@
-# Everything fits (Kasim features + my features)
+# Everything fits (Kasim features + my(V old classmate) features + priority/urgent warnings)
 # Keeps male voice as default but female voice is just male voice with a different accent
 
 
@@ -10,11 +10,27 @@ import time
 from PIL import Image, ImageTk
 from ultralytics import YOLO
 from narration2 import make_sentence, speak
+from location import describe_locations, make_location_sentence
+from priority import prioritize, urgent_message, set_focus
 
 # --- THEME & CONFIG ---
 MODEL_PATH, FPS_CAP, FEED_W, FEED_H = "yolo26n.pt", 30, 720, 480
 BG, PANEL_BG, ACCENT, ACCENT_DIM, BORDER, TEXT, TEXT_DIM, DANGER, SUCCESS = \
     "#0d0f14", "#13161e", "#00e5ff", "#00838f", "#1e2230", "#e8eaf0", "#5c6070", "#ff4757", "#2ed573"
+
+# Colorblind-friendly theme (Okabe-Ito palette). Status colors differ in brightness as well as hue,
+# so danger (orange) vs. success (yellow) never relies on a red/green distinction.
+THEMES = {
+    "default": dict(BG=BG, PANEL_BG=PANEL_BG, ACCENT=ACCENT, ACCENT_DIM=ACCENT_DIM, BORDER=BORDER,
+                    TEXT=TEXT, TEXT_DIM=TEXT_DIM, DANGER=DANGER, SUCCESS=SUCCESS),
+    "colorblind": dict(BG="#0d0f14", PANEL_BG="#1b2540", ACCENT="#56B4E9", ACCENT_DIM="#2E8BC9",
+                       BORDER="#7f8fb8", TEXT="#ffffff", TEXT_DIM="#aab0c4",
+                       DANGER="#D55E00", SUCCESS="#F0E442"),
+}
+
+# Bounding-box colors (BGR) from the Okabe-Ito palette, used when colorblind mode is on
+CB_BOX_COLORS = [(0, 159, 230), (233, 180, 86), (115, 158, 0), (66, 228, 240),
+                 (178, 114, 0), (0, 94, 213), (167, 121, 204)]
 
 class YOLOApp:
     def __init__(self, root: tk.Tk):
@@ -25,8 +41,9 @@ class YOLOApp:
 
         # Control flags and Audio state
         self.narration_on, self.paused, self.running = True, False, True
-        self.voice_speed, self.voice_index = 160, 1 
-        
+        self.voice_speed, self.voice_index = 160, 1
+        self.colorblind, self.C = False, THEMES["default"]
+
         self.stream = cv2.VideoCapture(0)
         self.latest_labels, self.latest_message, self.annotated = [], "", None
         self.yolo_lock = threading.Lock()
@@ -56,16 +73,28 @@ class YOLOApp:
 
             results = self.model(raw, verbose=False)
             labels = [self.model.names[int(box.cls[0])] for box in results[0].boxes]
-            message = make_sentence(labels)
-            annotated = results[0].plot()
+
+        ##### Kasim added for Location
+            height, width = raw.shape[:2]
+            items = describe_locations(results[0], self.model.names, width, height)
+        ##### Priority: rank by class importance, distance, and user focus objects
+            items = prioritize(items)
+            message = make_location_sentence(items)
+            alert = urgent_message(items)   # e.g. "Warning, car ahead, close" or None
+         #####
+            annotated = self._draw_boxes(raw, results[0]) if self.colorblind else results[0].plot()
 
             with self.yolo_lock:
-                self.annotated, self.latest_labels, self.latest_message = annotated, labels, message
+                # Show the warning in the NARRATION panel when there is one
+                self.annotated, self.latest_labels, self.latest_message = annotated, labels, (alert or message)
 
             # Narration style from GUI.py: heard only when objects are introduced
             # (Terminal printing is removed to follow your instructions)
             if self.narration_on:
-                speak(message, rate=self.voice_speed, voice_index=self.voice_index)
+                if alert:
+                    speak(alert, rate=self.voice_speed, voice_index=self.voice_index, urgent=True)
+                else:
+                    speak(message, rate=self.voice_speed, voice_index=self.voice_index)
 
     def _gui_loop(self):
         if not self.paused:
@@ -97,7 +126,8 @@ class YOLOApp:
     def _build_ui(self):
         title_font = tkfont.Font(family="Courier New", size=12, weight="bold")
         narr_font = tkfont.Font(family="Courier New", size=10, weight="bold")
-        status_font = tkfont.Font(family="Courier New", size=8)
+        status_font = self.status_font = tkfont.Font(family="Courier New", size=8)
+        self.sections = []
         btn_font = tkfont.Font(family="Courier New", size=9, weight="bold")
 
         header = tk.Frame(self.root, bg=BG, pady=5)
@@ -108,7 +138,7 @@ class YOLOApp:
 
         main_row = tk.Frame(self.root, bg=BG)
         main_row.pack(padx=16, pady=(0, 5))
-        
+
         feed_wrapper = tk.Frame(main_row, bg=BORDER, highlightthickness=1)
         feed_wrapper.pack(side="left")
         self.canvas = tk.Canvas(feed_wrapper, width=FEED_W, height=FEED_H, bg="#08090d", highlightthickness=0)
@@ -123,7 +153,9 @@ class YOLOApp:
         def section(title, pady_int=2):
             f = tk.Frame(right, bg=PANEL_BG, highlightthickness=1, highlightbackground=BORDER)
             f.pack(fill="x", pady=(0, 5), ipady=pady_int)
-            tk.Label(f, text=title, font=status_font, fg=ACCENT_DIM, bg=PANEL_BG).pack(anchor="w", padx=6, pady=(2, 2))
+            lbl = tk.Label(f, text=title, font=status_font, fg=ACCENT_DIM, bg=PANEL_BG)
+            lbl.pack(anchor="w", padx=6, pady=(2, 2))
+            self.sections.append((f, lbl))
             return f
 
         # Compacted sections for layout consistency
@@ -139,6 +171,20 @@ class YOLOApp:
         self.count_var = tk.StringVar(value="Objects : 0 | Unique : 0")
         tk.Label(count_sec, textvariable=self.count_var, font=status_font, fg=TEXT, bg=PANEL_BG).pack(anchor="w", padx=8)
 
+        # Priority: user types objects to hear about first, e.g. "chair, door"
+        prio_sec = section("▸ PRIORITY OBJECTS")
+        prio_row = tk.Frame(prio_sec, bg=PANEL_BG)
+        prio_row.pack(fill="x", padx=8, pady=1)
+        self.prio_entry = tk.Entry(prio_row, font=status_font, bg=BG, fg=TEXT, insertbackground=TEXT,
+                                   relief="flat", highlightthickness=1, highlightbackground=BORDER)
+        self.prio_entry.pack(side="left", fill="x", expand=True, ipady=2)
+        self.prio_entry.bind("<Return>", lambda e: self._apply_priority())
+        tk.Button(prio_row, text="SET", command=self._apply_priority, font=status_font,
+                  bg=ACCENT_DIM, fg=BG, relief="flat").pack(side="left", padx=(4, 0))
+        self.prio_var = tk.StringVar(value="none (e.g. chair, door)")
+        tk.Label(prio_sec, textvariable=self.prio_var, font=status_font, fg=TEXT_DIM, bg=PANEL_BG,
+                 wraplength=210, justify="left").pack(anchor="w", padx=8)
+
         ctrl_sec = section("▸ CONTROLS")
         self.pause_btn = tk.Button(ctrl_sec, text="⏸ PAUSE", command=self._toggle_pause, font=btn_font, bg=ACCENT, fg=BG, relief="flat")
         self.pause_btn.pack(fill="x", padx=8, pady=1)
@@ -148,35 +194,45 @@ class YOLOApp:
         # Audio Settings Section
         audio_sec = section("▸ AUDIO SETTINGS", pady_int=5)
         tk.Label(audio_sec, text="Voice Speed", font=status_font, fg=TEXT, bg=PANEL_BG).pack(anchor="w", padx=8)
-        
-        self.speed_scale = tk.Scale(audio_sec, from_=100, to_=300, orient="horizontal",
-                                    bg=PANEL_BG, fg=ACCENT, troughcolor=BG, 
+
+        self.speed_scale = tk.Scale(audio_sec, from_=100, to=300, orient="horizontal",
+                                    bg=PANEL_BG, fg=ACCENT, troughcolor=BG,
                                     highlightthickness=1, highlightbackground=BORDER,
                                     command=self._update_speed, showvalue=False, bd=0)
         self.speed_scale.set(self.voice_speed)
         self.speed_scale.pack(fill="x", padx=10)
-        
+
         self.speed_label = tk.Label(audio_sec, text=str(self.voice_speed), font=btn_font, fg=ACCENT, bg=PANEL_BG)
         self.speed_label.pack()
 
         # Male and Female buttons
         v_frame = tk.Frame(audio_sec, bg=PANEL_BG)
         v_frame.pack(fill="x", padx=10, pady=2)
-        self.m_btn = tk.Button(v_frame, text="MALE", command=lambda: self._set_voice(0), 
-                               font=btn_font, bg=PANEL_BG, fg=TEXT, 
+        self.m_btn = tk.Button(v_frame, text="MALE", command=lambda: self._set_voice(0),
+                               font=btn_font, bg=PANEL_BG, fg=TEXT,
                                highlightthickness=1, highlightbackground=TEXT, relief="flat")
         self.m_btn.pack(side="left", expand=True, fill="x", padx=2)
-        
-        self.f_btn = tk.Button(v_frame, text="FEMALE", command=lambda: self._set_voice(1), 
-                               font=btn_font, bg=ACCENT_DIM, fg=BG, 
+
+        self.f_btn = tk.Button(v_frame, text="FEMALE", command=lambda: self._set_voice(1),
+                               font=btn_font, bg=ACCENT_DIM, fg=BG,
                                highlightthickness=1, highlightbackground=ACCENT, relief="flat")
         self.f_btn.pack(side="left", expand=True, fill="x", padx=2)
 
+        self.cb_btn = tk.Button(ctrl_sec, text="◐ COLORBLIND: OFF", command=self._toggle_colorblind, font=btn_font, bg=ACCENT_DIM, fg=BG, relief="flat")
+        self.cb_btn.pack(fill="x", padx=8, pady=1)
+
         tk.Button(ctrl_sec, text="✕ QUIT", command=self._quit, font=btn_font, bg=DANGER, fg=BG, relief="flat").pack(fill="x", padx=8, pady=1)
 
+    def _apply_priority(self):
+        # Reads the entry box and tells priority.py which objects to boost
+        text = self.prio_entry.get()
+        set_focus(text)
+        names = ", ".join(w.strip().lower() for w in text.split(",") if w.strip())
+        self.prio_var.set(f"focus: {names}" if names else "none (e.g. chair, door)")
+
     def _update_speed(self, val):
-        self.voice_speed = int(val)
-        self.speed_label.config(text=val)
+        self.voice_speed = int(float(val))
+        self.speed_label.config(text=str(self.voice_speed))
 
     def _set_voice(self, idx):
         # Switches voice index and updates button visuals
@@ -190,11 +246,52 @@ class YOLOApp:
 
     def _toggle_pause(self):
         self.paused = not self.paused
-        self.pause_btn.config(text="▶ RESUME" if self.paused else "⏸ PAUSE", bg=SUCCESS if self.paused else ACCENT)
+        self.pause_btn.config(text="▶ RESUME" if self.paused else "⏸ PAUSE", bg=self.C["SUCCESS"] if self.paused else self.C["ACCENT"])
 
     def _toggle_narration(self):
         self.narration_on = not self.narration_on
-        self.narr_btn.config(text="🔊 NARRATION: ON" if self.narration_on else "🔇 NARRATION: OFF", bg=ACCENT_DIM if self.narration_on else BORDER)
+        self.narr_btn.config(text="🔊 NARRATION: ON" if self.narration_on else "🔇 NARRATION: OFF", bg=self.C["ACCENT_DIM"] if self.narration_on else self.C["BORDER"])
+
+    def _toggle_colorblind(self):
+        self.colorblind = not self.colorblind
+        new = THEMES["colorblind" if self.colorblind else "default"]
+        # Map every color in the current theme to its counterpart in the new one
+        mapping = {self.C[k].lower(): new[k] for k in new}
+        self._recolor(self.root, mapping)
+        self.C = new
+        # Sidebar: thicker borders, bright section titles and bold text, so the change isn't color-only
+        for frame, title in self.sections:
+            frame.config(highlightthickness=3 if self.colorblind else 1)
+            title.config(fg=new["ACCENT"] if self.colorblind else new["ACCENT_DIM"])
+        self.status_font.configure(weight="bold" if self.colorblind else "normal")
+        self.cb_btn.config(text="◐ COLORBLIND: ON" if self.colorblind else "◐ COLORBLIND: OFF")
+
+    def _recolor(self, widget, mapping):
+        for opt in ("bg", "fg", "highlightbackground", "troughcolor", "insertbackground"):
+            try:
+                cur = str(widget.cget(opt)).lower()
+            except tk.TclError:
+                continue
+            if cur in mapping:
+                widget.config(**{opt: mapping[cur]})
+        for child in widget.winfo_children():
+            self._recolor(child, mapping)
+
+    def _draw_boxes(self, raw, result):
+        # Colorblind-safe replacement for results.plot(): Okabe-Ito colors, thick boxes, high-contrast labels
+        img = raw.copy()
+        for box in result.boxes:
+            cls = int(box.cls[0])
+            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+            color = CB_BOX_COLORS[cls % len(CB_BOX_COLORS)]
+            label = f"{self.model.names[cls]} {float(box.conf[0]):.2f}"
+            cv2.rectangle(img, (x1, y1), (x2, y2), color, 3)
+            (tw, th), bl = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+            top = max(y1 - th - bl - 4, 0)
+            cv2.rectangle(img, (x1, top), (x1 + tw + 6, top + th + bl + 4), color, -1)
+            text_color = (0, 0, 0) if sum(color) > 300 else (255, 255, 255)
+            cv2.putText(img, label, (x1 + 3, top + th + 2), cv2.FONT_HERSHEY_SIMPLEX, 0.6, text_color, 2)
+        return img
 
     def _quit(self):
         # Proper shutdown sequence to prevent core dump
