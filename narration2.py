@@ -3,15 +3,17 @@
 # How it works
 #  - speak() BLOCKS until the sentence has finished playing. speaker.Speaker calls it
 #    from its own background thread and relies on that to know when speech is busy.
+#    (A single long-lived pyttsx3 engine is not used: on Windows, pyttsx3 2.99 goes
+#    silent after the first runAndWait(); each later sentence returns in ~0.1 s.)
 #    Do not call speak() directly from the YOLO or GUI thread (it would stall them);
 #    use speaker.Speaker, or speak_async() below.
-#  - Speech runs through the operating system's own tool, launched fresh for each
-#    sentence, so it never goes silent after the first announcement:
-#        macOS   -> `say`
-#        Windows -> PowerShell + System.Speech (built in)
+#  - Speech runs through the operating system's own tool, so it never goes silent after
+#    the first announcement:
+#        macOS   -> `say` (one process per sentence)
+#        Windows -> one PowerShell + System.Speech process kept open for all sentences
+#                   (falls back to one PowerShell process per sentence if it fails)
 #        Linux   -> `espeak-ng` / `espeak` if installed, otherwise pyttsx3
-#  - Because macOS / Windows / espeak run as separate processes, speech can be
-#    interrupted (urgent=True or stop_speaking()). The pyttsx3 fallback cannot.
+#  - Speech can be interrupted (urgent=True or stop_speaking()). The pyttsx3 fallback cannot.
 #  - Routine narration: spoken only when the message changes, with MIN_GAP seconds
 #    between sentences.
 #  - urgent=True: skips MIN_GAP, interrupts what is playing, and the same warning
@@ -23,6 +25,7 @@
 
 import os
 import platform
+import queue
 import shutil
 import subprocess
 import threading
@@ -72,6 +75,9 @@ def _run(cmd, env=None, **kwargs):
 
 def _interrupt_current():
     """Stops whatever is being spoken right now (macOS / Windows / espeak only)."""
+    worker = _worker
+    if worker is not None:
+        worker.stop()
     with _proc_lock:
         proc = _current_proc
         if proc is not None and proc.poll() is None:
@@ -98,6 +104,137 @@ def _say_mac(text, rate, voice_index):
 
 
 # ---------------- Windows ----------------
+# Normally one PowerShell process stays open (_SpeechWorker) and speaks each sentence it is
+# sent, which saves ~0.5 s of PowerShell start-up per sentence. Speech runs asynchronously
+# inside it, so "STOP" cancels mid-sentence. If the worker can't start or stops answering,
+# each sentence falls back to its own PowerShell process (_say_windows_once).
+_WORKER_SCRIPT = r"""
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+if ($env:NARR_NULL -eq '1') { $s.SetOutputToNull() }
+$in = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding $false))
+$prompt = $null
+[Console]::Out.WriteLine('READY'); [Console]::Out.Flush()
+$task = $in.ReadLineAsync()
+while ($true) {
+  if ($task.Wait(20)) {
+    $line = $task.Result
+    if ($line -eq $null) { break }
+    $task = $in.ReadLineAsync()
+    $f = $line.Split("`t", 4)
+    if ($f[0] -eq 'STOP') { $s.SpeakAsyncCancelAll() }
+    elseif ($f[0] -eq 'SAY' -and $f.Length -eq 4) {
+      $s.SpeakAsyncCancelAll()
+      try { $s.SelectVoiceByHints([Enum]::Parse([System.Speech.Synthesis.VoiceGender], $f[2])) } catch {}
+      $s.Rate = [int]$f[1]
+      $prompt = $s.SpeakAsync($f[3])
+    }
+  }
+  if ($prompt -ne $null -and $prompt.IsCompleted) {
+    [Console]::Out.WriteLine('DONE'); [Console]::Out.Flush(); $prompt = $null
+  }
+}
+"""
+WORKER_START_TIMEOUT = 15.0
+
+
+class _SpeechWorker:
+    """One long-lived PowerShell + System.Speech process. say() blocks until the sentence
+    finishes or is stopped; stop() may be called from any thread."""
+
+    def __init__(self, silent=False):
+        env = os.environ.copy()
+        env["NARR_NULL"] = "1" if silent else "0"
+        self.proc = subprocess.Popen(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", _WORKER_SCRIPT],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", bufsize=1, env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.lines = queue.Queue()
+        self.speaking = False
+        self._write_lock = threading.Lock()
+        threading.Thread(target=self._read, daemon=True).start()
+        try:
+            ready = self.lines.get(timeout=WORKER_START_TIMEOUT)
+        except queue.Empty:
+            ready = None
+        if ready != "READY":
+            self.close()
+            raise RuntimeError("speech worker did not start")
+
+    def _read(self):
+        for line in self.proc.stdout:
+            self.lines.put(line.strip())
+        self.lines.put(None)               # process ended
+
+    def _send(self, line):
+        with self._write_lock:
+            self.proc.stdin.write(line + "\n")
+            self.proc.stdin.flush()
+
+    def say(self, text, sapi_rate, gender):
+        text = " ".join(text.split())      # no tabs or newlines inside the command
+        self.speaking = True
+        try:
+            self._send(f"SAY\t{sapi_rate}\t{gender}\t{text}")
+            # Generous limit (very slow speech is ~0.15 s per character)
+            done = self.lines.get(timeout=5.0 + 0.25 * len(text))
+        except queue.Empty:
+            raise RuntimeError("speech worker stopped answering")
+        finally:
+            self.speaking = False
+        if done != "DONE":
+            raise RuntimeError("speech worker ended")
+
+    def stop(self):
+        if self.speaking:
+            try:
+                self._send("STOP")
+            except Exception:
+                pass
+
+    def close(self):
+        try:
+            self.proc.kill()
+        except Exception:
+            pass
+
+
+_worker = None
+_worker_failed = False             # set once the worker can't be started: use the fallback
+_worker_lock = threading.Lock()
+
+
+def _get_worker():
+    global _worker, _worker_failed
+    with _worker_lock:
+        if _worker is not None and _worker.proc.poll() is not None:
+            _worker = None         # it exited; start a new one
+        if _worker is None and not _worker_failed:
+            try:
+                _worker = _SpeechWorker()
+            except Exception as e:
+                _worker_failed = True
+                print(f"[AUDIO ERROR]: speech worker unavailable, starting PowerShell per sentence ({e})")
+        return _worker
+
+
+def _drop_worker(worker):
+    global _worker
+    with _worker_lock:
+        if _worker is worker:
+            _worker = None
+    worker.close()
+
+
+def warm_up():
+    """Starts the Windows speech worker ahead of the first sentence (call from a background
+    thread at startup). Does nothing on other systems."""
+    if _OS == "Windows":
+        _get_worker()
+
+
 _PS_SCRIPT = (
     "Add-Type -AssemblyName System.Speech;"
     "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;"
@@ -108,18 +245,32 @@ _PS_SCRIPT = (
 )
 
 
-def _say_windows(text, rate, voice_index):
-    # Map words-per-minute (100-300) to SAPI rate (-10..10); 175 wpm ~ 0
-    sapi_rate = max(-10, min(10, round((rate - 175) / 12.5)))
+def _say_windows_once(text, sapi_rate, gender):
+    """Fallback: a fresh PowerShell process for this one sentence."""
     env = os.environ.copy()
     env["NARR_TEXT"] = text            # passed via env so quotes can't break it
     env["NARR_RATE"] = str(sapi_rate)
-    env["NARR_GENDER"] = "Female" if voice_index == 1 else "Male"
+    env["NARR_GENDER"] = gender
     _run(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS_SCRIPT],
         env=env,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
+
+
+def _say_windows(text, rate, voice_index):
+    # Map words-per-minute (100-300) to SAPI rate (-10..10); 175 wpm ~ 0
+    sapi_rate = max(-10, min(10, round((rate - 175) / 12.5)))
+    gender = "Female" if voice_index == 1 else "Male"
+    worker = _get_worker()
+    if worker is not None:
+        try:
+            worker.say(text, sapi_rate, gender)
+            return
+        except Exception as e:
+            print(f"[AUDIO ERROR]: {e}; restarting it")
+            _drop_worker(worker)
+    _say_windows_once(text, sapi_rate, gender)
 
 
 # ---------------- Linux ----------------
@@ -138,7 +289,11 @@ def _say_pyttsx3(text, rate, voice_index):
 
     engine = pyttsx3.init()
     try:
-        voices = engine.getProperty("voices") or []
+        try:
+            voices = engine.getProperty("voices") or []
+        except Exception as e:   # still speak, with the default voice
+            print(f"[AUDIO ERROR]: could not list voices, using the default voice ({e})")
+            voices = []
         if 0 <= voice_index < len(voices):
             engine.setProperty("voice", voices[voice_index].id)
         engine.setProperty("rate", rate)

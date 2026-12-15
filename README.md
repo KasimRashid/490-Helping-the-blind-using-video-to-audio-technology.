@@ -148,42 +148,46 @@ This installs all required libraries for using yolo including:
 
 ---
 
+## 5. Extra packages for speech and the document reader
+pip install pyttsx3 easyocr==1.7.2
+
+EasyOCR downloads its models to `~/.EasyOCR` on the first scan.
+
+---
+
 # Running the Program
 
-Program execute by running: python main.py
+Main app (camera, narration, document reader): `python GUI2.py`
+
+Older entry points: `python main.py` (detection only), `python GUI.py` (needs `mysql-connector`).
+
+Tests: `python -m unittest discover tests`
+
+---
+
+# Implemented Features (GUI2.py)
+
+- **Object narration**: YOLO detections are spoken with side and distance ("Chair on your left, close."). `announcer.py` tracks objects across frames, so a still scene is announced once; only new objects, real moves and approaching objects are spoken. Box jitter, brief detection loss and duplicate boxes are ignored.
+- **Hazard warnings**: nearby dangers (`priority.py`) are spoken first and interrupt routine narration, with slowly spaced reminders while they stay close.
+- **Speech**: `narration2.py` keeps one Windows speech process running for fast replies (falls back to one PowerShell call per sentence; espeak on Linux). `speaker.py` plays one thing at a time: answers and reading come before background narration, and outdated narration is dropped.
+- **Document Reader**: open an image or scan the camera, see the text, and hear it with READ TEXT. `document.py` keeps reading order (headings, paragraphs, columns, table rows).
+- **Menu Tools (testing)**: Read Menu, Find Price and What's Under (`menu.py`). Unclear or ambiguous prices are skipped instead of guessed.
+- **Interface**: resizable window, scrollable sidebar and text boxes, pause and narration toggles, voice speed and voice settings, colorblind theme.
+
+Demo:
+1. `python GUI2.py`
+2. Click **▸ DOCUMENT READER** under the camera feed (closed by default).
+3. Click **OPEN IMAGE** to pick a photo of a page, sign or label, or point the camera at it and click **SCAN CAMERA**.
+4. Click **READ TEXT** to hear it; click **STOP READING** to stop.
+5. Menus: open **▸ MENU TOOLS (TESTING)** inside the reader, then **READ MENU**, **FIND PRICE**, or **WHAT'S UNDER** (default $15).
+
+If text-to-speech cannot start, the GUI still works without audio and prints the error.
 
 ---
 
 # Future Development Plans (work in progress)
 
-## 1. Audio Narration
-
-Detected objects will be converted into speech feedback.
-
-Example:
-Person detected ahead.
-Chair detected on the right.
-
-Possible implementation: pyttsx3 text to speech 
-
----
-
-## 2. Object Position Detection
-
-Feature that we read data that we have from detection and geomotry functions
-
-Example outputs:
-person left
-chair center 20 cm
-Red table right 
-
-Example narration:
-Chair is center 20 cm from your position. Red table right.
-Person in front of you.
-
----
-
-## 3. Picture mode???
+## 1. Picture mode???
 
 We can still use an api but we should limit how it is used. An example where an api can be useful is when user presses describe button the camera captures the image and a api like Google or Azure can analyzes scene and we can use python to narrate the description of scene back to user. So basically we use the speed of the api to get the description then we use python to narrate in a timely manner.
 
@@ -193,43 +197,15 @@ A person takes a picture in the park
 
 ---
 
-# Menu Reader (prototype, GUI2.py)
+# PaddleOCR comparison (optional, separate environment)
 
-Files: `reading_mode.py` (page crop + OCR lines with box and confidence), `menu.py` (item/price pairing and questions), `speaker.py` (answers play before background narration).
-
-Setup (app environment, on top of `requirements.txt`): `.\venv\Scripts\python -m pip install pyttsx3 easyocr==1.7.2`. EasyOCR models download to `~/.EasyOCR` on first scan. `requirements.txt` is unchanged; these two are extra for the menu reader and speech.
-
-If text-to-speech cannot start (for example no SAPI voices available), the GUI still opens and works without audio; the error is printed to the console.
-
-### PaddleOCR comparison (separate environment)
-
-PaddleOCR cannot share the app environment: its `paddlex` dependency pins OpenCV contrib 4.10 and `PyYAML<=6.0.2`, which conflict with `requirements.txt`, and installing everything together makes pip fall back to the old PaddleOCR 2.10. Use a second virtual environment (PowerShell; versions verified here):
+PaddleOCR conflicts with `requirements.txt` (its `paddlex` dependency pins OpenCV contrib 4.10 and `PyYAML<=6.0.2`), so it needs its own environment. The GUI uses EasyOCR; PaddleOCR is only for comparing OCR engines on the generated sample menus (`tests/sample_menus.py`).
 
 ```powershell
 python -m venv venv-paddle
 .\venv-paddle\Scripts\python -m pip install paddlepaddle==3.3.1 paddleocr==3.8.0
-```
-
-`reading_mode.py` sets `ocr_version="PP-OCRv5"`, `device="cpu"` and `enable_mkldnn=False` explicitly, because newer PaddleOCR 3.x releases default to a newer model and the default oneDNN CPU path can raise `NotImplementedError`.
-
-The sample menus are generated in code (`tests/sample_menus.py`), so both environments score the same images. From the repository folder:
-
-```powershell
 .\venv\Scripts\python tests\test_ocr_samples.py --compare --engine easyocr
 .\venv-paddle\Scripts\python tests\test_ocr_samples.py --compare --engine paddleocr
 ```
 
-The GUI uses EasyOCR (`OCR_ENGINE = "easyocr"` in `GUI2.py`); PaddleOCR is for this comparison only.
-
-Demo (PowerShell, app environment):
-1. `.\venv\Scripts\python GUI2.py`
-2. Click **OPEN MENU PHOTO** and pick a clear photo of one menu page (or point the camera at a page and click **SCAN CAMERA**).
-3. Click **READ MENU**, pick an item and click **FIND PRICE**, or type a price (default 15) and click **WHAT'S UNDER**.
-
-Prices that are unclear, missing, or line up with more than one item are skipped instead of guessed (including items with two prices such as `$12.00 / $18.00`). OCR's `S8.50` is read as `$8.50`. Prices are kept inside their own column. The last successful scan (text, boxes, confidence) is kept in memory with its menu; a failed scan keeps the previous one and says so.
-
-Testing so far uses generated sample images, unit tests, and smoke checks that the live camera feed starts and that answers are dispatched to the speech engine; real menu photos and audible output have not been verified.
-
-Tests: `.\venv\Scripts\python -m unittest discover tests`.
-
----
+`reading_mode.py` sets `ocr_version="PP-OCRv5"`, `device="cpu"` and `enable_mkldnn=False`, because newer PaddleOCR 3.x releases default to a newer model and the default oneDNN CPU path can raise `NotImplementedError`.

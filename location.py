@@ -84,6 +84,10 @@ def describe_locations(result, names, width, height):
             "vertical": get_vertical(cy, height),
             "distance": get_distance(area, frame_area),
             "area": area,
+            "x": cx / width,             # 0 = left edge, 1 = right edge (used by announcer.py)
+            "size": area / frame_area,   # share of the frame the box fills
+            "conf": float(box.conf[0]) if hasattr(box, "conf") else 1.0,
+            "box": (x1 / width, y1 / height, x2 / width, y2 / height),
         })
 
     items.sort(key=lambda i: i["area"], reverse=True)

@@ -156,6 +156,60 @@ class ColumnTests(unittest.TestCase):
         self.assertIn(("$17.00", "price with no item"), m.skipped)
 
 
+class WordBoxTests(unittest.TestCase):
+    # EasyOCR returns one box per word, sometimes out of reading order (boxes taken from a real run)
+    def test_words_of_one_name_are_joined(self):
+        lines = [line("Tomato", 37, 141, 171, 179), line("6.50", 499, 141, 583, 179),
+                 line("Grilled", 35, 409, 149, 449, 0.73), line("Salmon", 159, 411, 293, 449, 0.64),
+                 line("21.00", 477, 411, 583, 449), line("Soup", 174, 134, 277, 188)]
+        m = menu.build_menu(lines)
+        self.assertEqual([(i.name, i.price) for i in m.items], [("Tomato Soup", 6.5), ("Grilled Salmon", 21.0)])
+        self.assertEqual(menu.find_price(m, "tomato soup"), "Tomato Soup costs $6.50.")
+
+    def test_words_are_not_joined_across_columns_or_prices(self):
+        lines = [line("French", 36, 318, 160, 358), line("Toast", 171, 321, 271, 359), line("9.00", 499, 321, 583, 359),
+                 line("Veggie", 634, 318, 758, 368), line("11.50", 1079, 321, 1183, 359), line("Wrap", 759, 314, 859, 370)]
+        self.assertEqual(pairs(lines), {"French Toast": 9.0, "Veggie Wrap": 11.5})
+
+    def test_two_sizes_still_skipped_after_joining(self):
+        lines = [line("Pizza", 38, 231, 134, 269), line("Margherita", 144, 231, 300, 269),
+                 line("12.00", 329, 231, 433, 269), line("18.00", 479, 231, 583, 269)]
+        m = menu.build_menu(lines)
+        self.assertEqual(m.items, [])
+        self.assertIn(("Pizza Margherita", "more than one price"), m.skipped)
+
+
+class DollarReadAsDigitTests(unittest.TestCase):
+    # EasyOCR read "$17.50" as "817.50" and "$7.75" as "87.75" (Georgia font, confidence 0.6-0.7)
+    def test_misread_dollar_on_a_dollar_menu_is_unclear(self):
+        lines = [line("Bruschetta", 40, 100, 240, 130), line("S8.00", 500, 100, 580, 130),
+                 line("Minestrone Soup", 40, 200, 340, 230), line("87.75", 500, 200, 580, 230, 0.84),
+                 line("Lasagna", 40, 300, 200, 330), line("817.50", 480, 300, 580, 330, 0.96)]
+        m = menu.build_menu(lines)
+        self.assertEqual(pairs(lines), {"Bruschetta": 8.0})
+        self.assertIn(("87.75", "unclear price"), m.skipped)
+        self.assertIn(("817.50", "unclear price"), m.skipped)
+
+    def test_three_digit_dollar_lookalike_is_unclear_without_dollar_signs(self):
+        lines = [line("Lasagna", 40, 300, 200, 330), line("817.50", 480, 300, 580, 330),
+                 line("Wine Bottle", 40, 400, 240, 430), line("120.00", 480, 400, 580, 430)]
+        self.assertEqual(pairs(lines), {"Wine Bottle": 120.0})
+
+    def test_inline_misread_is_unclear(self):
+        lines = [line("Steak $24.00", 40, 100, 400, 130), line("Lasagna ..... 817.50", 40, 200, 400, 230)]
+        self.assertEqual(pairs(lines), {"Steak": 24.0})
+
+    def test_ordinary_prices_are_not_affected(self):
+        lines = [line("Soup", 40, 100, 140, 130), line("$8.50", 500, 100, 580, 130),
+                 line("Salad", 40, 200, 140, 230), line("8.50", 500, 200, 580, 230),
+                 line("Steak", 40, 300, 140, 330), line("38.00", 500, 300, 580, 330),
+                 line("Fish Tacos S82.00", 40, 400, 580, 430)]
+        # Bare 38.00 on a "$" menu could be "$8.00" misread, so only it is skipped
+        self.assertEqual(pairs(lines), {"Soup": 8.5, "Salad": 8.5, "Fish Tacos": 82.0})
+        self.assertEqual(pairs([line("Steak", 40, 300, 140, 330), line("38.00", 500, 300, 580, 330)]),
+                         {"Steak": 38.0})
+
+
 class LimitTests(unittest.TestCase):
     def test_valid_limits(self):
         for text, value in (("15", 15.0), ("$15", 15.0), (" 12.50 ", 12.5), ("0", 0.0), (".5", 0.5)):
