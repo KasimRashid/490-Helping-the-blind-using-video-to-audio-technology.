@@ -10,8 +10,14 @@
 #     read as one line and a second price read with low confidence
 #   - a low-confidence price
 #
+# Some engines (EasyOCR) return one box per word ("Grilled", "Salmon"). Neighbouring words on
+# the same row are joined into one line first, so the price goes with the whole name.
+#
 # OCR often reads "$" as "S" (S8.50). "S" counts as "$" only before a full two-decimal price
 # that stands alone or follows a separator, so names starting with S are never prices.
+# OCR also reads "$" as a digit ("$17.50" -> "817.50", "$7.75" -> "87.75"), often with high
+# confidence. A price without "$" whose first digit looks like "$" (3, 4, 5, 8) and is followed
+# by a whole price is unclear when the page shows "$" elsewhere, or when it is $300 or more.
 #
 # MenuSession keeps the current menu and the scan it came from in memory.
 # A failed or empty scan never replaces them.
@@ -23,6 +29,7 @@ from dataclasses import dataclass, field
 MIN_PRICE_CONFIDENCE = 0.5
 ROW_OVERLAP = 0.5            # vertical overlap (fraction of the shorter box) to count as the same row
 LANE_PAD = 0.3               # price boxes this close (fraction of box height) share a lane
+WORD_GAP = 1.0               # words this close (fraction of box height) on one row are one line
 
 _SEP = r"[\s.\-_:…·]"
 _DEC = r"\d{1,3}[.,]\d{2}"
@@ -66,6 +73,14 @@ def _price_field_count(text):
     return len(found) if found and CONNECTOR.fullmatch(PRICE_TOKEN.sub(" ", text)) else 0
 
 
+def _dollar_misread(token, dollar_page):
+    """True when a bare price like '817.50' may really be '$17.50' with the "$" read as a digit."""
+    token = token.strip()
+    whole = re.match(r"\d*", token).group()
+    return (token[:1] in "3458" and len(whole) >= 2
+            and (dollar_page or len(whole) >= 3))
+
+
 def parse_limit(text):
     """User's 'under' price: '15', '$15', '15.5', '15.50' -> float; anything else -> None.
     Rejects negatives, NaN, infinity, exponents and other formats."""
@@ -101,20 +116,60 @@ def _lane_of(lanes, x0):
     return max(i for i, lane in enumerate(lanes) if lane[0] <= x0 + 1e-6) if lanes else 0
 
 
+@dataclass
+class _Line:
+    text: str
+    box: tuple
+    confidence: float
+
+
+def _is_price_text(text):
+    return parse_price(text) is not None or _price_field_count(text) >= 2 or CONNECTOR.fullmatch(text)
+
+
+def _merge_words(lines):
+    """Joins neighbouring non-price boxes on the same row ("Tomato" + "Soup") into one line.
+    Keeps the reading order of each line's first word. Prices are never joined."""
+    groups = []                   # [first index, line]
+    for i, line in sorted(enumerate(lines), key=lambda pair: pair[1].box[0]):
+        text = line.text.strip()
+        if _is_price_text(text):
+            groups.append([i, line])
+            continue
+        for group in groups:
+            prev = group[1]
+            h = min(prev.box[3] - prev.box[1], line.box[3] - line.box[1])
+            gap = line.box[0] - prev.box[2]
+            if (not _is_price_text(prev.text.strip()) and not INLINE_PRICE.match(prev.text.strip())
+                    and _row_overlap(prev.box, line.box) and -0.5 * h <= gap <= WORD_GAP * h):
+                box = (prev.box[0], min(prev.box[1], line.box[1]), max(prev.box[2], line.box[2]),
+                       max(prev.box[3], line.box[3]))
+                group[1] = _Line(f"{prev.text.strip()} {text}", box, min(prev.confidence, line.confidence))
+                group[0] = min(group[0], i)
+                break
+        else:
+            groups.append([i, line])
+    return [line for _, line in sorted(groups, key=lambda g: g[0])]
+
+
 def build_menu(lines, source=""):
     menu = Menu(source=source)
+    lines = _merge_words(lines)
     order = {id(line): i for i, line in enumerate(lines)}
     # texts: dicts with line, name, cands (prices found inside the line itself)
     # prices: (line, cands) for standalone prices and whole price fields
     # A candidate is (value or None if ambiguous, confidence, clear)
     texts, prices = [], []
     spans = []                    # (x0, x1, row box) of every price on the page
+    dollar_page = any(token[:1] in "$S" for line in lines for token in PRICE_TOKEN.findall(line.text))
 
     for line in lines:
         text = line.text.strip()
         conf = line.confidence
         clear = conf >= MIN_PRICE_CONFIDENCE
         value = parse_price(text)
+        if value is not None and _dollar_misread(text, dollar_page):
+            clear = False
         count = 0 if value is not None else _price_field_count(text)
         if value is not None or count >= 2:
             cands = [(value, conf, clear)] if value is not None else [(None, conf, clear)] * count
@@ -132,6 +187,9 @@ def build_menu(lines, source=""):
                 entry["cands"] = [(None, conf, clear)] * 2
             else:
                 entry["name"] = name
+                if (price_group == "plain" and text[m.start("plain") - 1] != "S"
+                        and _dollar_misread(m.group("plain"), dollar_page)):
+                    clear = False
                 entry["cands"] = [(_to_float(m.group(price_group)), conf, clear)]
             # Estimate where the price sits inside the box, for the price lanes
             start = line.box[0] + (line.box[2] - line.box[0]) * m.start(price_group) / max(len(text), 1)
